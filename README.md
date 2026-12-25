@@ -16,6 +16,14 @@ Drop a batch into the browser or point the CLI at a directory. Watch each file m
 
 Choose your binary from [Releases](../../releases) or [build from source](#build-from-source).
 
+| Platform | Download |
+| --- | --- |
+| Windows | `gotohp-rs-windows-x64.exe` or `gotohp-rs-windows-arm64.exe` |
+| macOS | `gotohp-rs-macos-arm64` (Apple Silicon) or `gotohp-rs-macos-x64` (Intel) |
+| Linux / Armbian | `gotohp-rs-linux-x64`, `gotohp-rs-linux-arm64`, or `gotohp-rs-linux-armv7` |
+
+GitHub Actions builds and tests these binaries and publishes a SHA-256 checksum for each. On macOS and Linux, run `chmod +x <downloaded-file>` before launching it. macOS binaries are not signed or notarized.
+
 1. **Open the desk.** Run `gotohp-rs` with no arguments to open your browser. On a headless machine, use `gotohp-rs serve --no-open`.
 2. **Choose an account.** The app reads an existing `gotohp.config` if available. Otherwise, open **Account** to import a compatible gotohp credential or use the Google Embedded Setup flow when accepted by Google.
 3. **Upload.** Pick or drop media, adjust **Settings**, and press **Start upload**. The tab title shows batch progress, even when you switch tabs. Click **Notify on finish** and grant browser permission to get a completion summary. Keep the desk open; notifications are sent by the page. The Windows native picker reads files directly; browser-only selection stages files locally first.

@@ -1,0 +1,141 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            extension: .exe
+          - platform: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            extension: .exe
+          - platform: macos-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - platform: macos-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - platform: linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - platform: linux-arm64
+            runner: ubuntu-24.04
+            target: aarch64-unknown-linux-gnu
+            packages: gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc
+            runner_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER=qemu-aarch64 -L /usr/aarch64-linux-gnu
+          - platform: linux-armv7
+            runner: ubuntu-24.04
+            target: armv7-unknown-linux-gnueabihf
+            packages: gcc-arm-linux-gnueabihf libc6-dev-armhf-cross qemu-user
+            linker_env: CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
+            runner_env: CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER=qemu-arm -L /usr/arm-linux-gnueabihf
+    env:
+      TARGET: ${{ matrix.target }}
+      RUST_VERSION: '1.95.0'
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Check release tag matches the package version
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: grep -Fx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+
+      - name: Build and test on Windows or macOS
+        if: runner.os != 'Linux'
+        shell: bash
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --target "$TARGET"
+          cargo +"$RUST_VERSION" test --locked --target "$TARGET"
+          cargo +"$RUST_VERSION" build --release --locked --target "$TARGET"
+          "./target/$TARGET/release/gotohp-rs${{ matrix.extension }}" --version
+
+      - name: Build and test on Debian Bookworm
+        if: runner.os == 'Linux'
+        env:
+          PACKAGES: ${{ matrix.packages }}
+          LINKER_ENV: ${{ matrix.linker_env }}
+          RUNNER_ENV: ${{ matrix.runner_env }}
+        shell: bash
+        run: |
+          docker run --rm --volume "$PWD:/project" --workdir /project \
+            --env TARGET --env PACKAGES --env LINKER_ENV --env RUNNER_ENV \
+            --env CARGO_PROFILE_RELEASE_LTO --env CARGO_TERM_COLOR \
+            "rust:${RUST_VERSION}-bookworm" bash -euxo pipefail -c '
+              if [[ -n "$PACKAGES" ]]; then
+                apt-get update
+                apt-get install -y --no-install-recommends $PACKAGES
+                export "$LINKER_ENV" "$RUNNER_ENV"
+              fi
+              rustup target add "$TARGET"
+              cargo test --locked --target "$TARGET"
+              cargo build --release --locked --target "$TARGET"
+              cargo run --release --locked --target "$TARGET" -- --version
+            '
+
+      - name: Package executable and checksum
+        shell: bash
+        env:
+          BINARY: gotohp-rs-${{ matrix.platform }}${{ matrix.extension }}
+          EXTENSION: ${{ matrix.extension }}
+        run: |
+          mkdir -p dist
+          cp "target/$TARGET/release/gotohp-rs$EXTENSION" "dist/$BINARY"
+          cd dist
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            shasum -a 256 "$BINARY" > "$BINARY.sha256"
+          else
+            sha256sum "$BINARY" > "$BINARY.sha256"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Verify and publish all platforms
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum --check ./*.sha256
+          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "gotohp-rs $GITHUB_REF_NAME"
