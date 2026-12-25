@@ -42,7 +42,9 @@ async function api(path, body, options = {}) {
   const response = await fetch(`/api/${path}`, request);
   if (!response.ok) {
     const issue = await response.json().catch(() => null);
-    throw new Error(issue?.error || (response.status === 403 ? 'Reopen the launch URL from your terminal.' : `Local server returned HTTP ${response.status}.`));
+    const error = new Error(issue?.error || (response.status === 403 ? 'Reopen the launch URL from your terminal.' : `Local server returned HTTP ${response.status}.`));
+    error.status = response.status;
+    throw error;
   }
   return response;
 }
@@ -480,9 +482,36 @@ $('account-form').onsubmit = event => {
 $('accounts-dialog').addEventListener('close', () => $('account-form').reset());
 $('settings-dialog').addEventListener('close', () => $('settings-form').reset());
 
-if (token) {
-  loadConfig().catch(error => message(error.message));
+async function openDesk() {
+  await loadConfig();
+  if ($('unlock-dialog').open) $('unlock-dialog').close();
   listen();
+}
+
+$('unlock-dialog').addEventListener('cancel', event => event.preventDefault());
+$('unlock-form').onsubmit = async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const input = form.elements.password;
+  const submit = event.submitter;
+  submit.disabled = true;
+  message('', 'unlock-error');
+  try {
+    await api('unlock', {password: input.value});
+    input.value = '';
+    await openDesk();
+  } catch (error) {
+    message(error.message, 'unlock-error');
+    input.select();
+  } finally { submit.disabled = false; }
+};
+
+controls();
+if (token) {
+  openDesk().catch(error => {
+    if (error.status === 401) $('unlock-dialog').showModal();
+    else { connection(false); message(error.message); }
+  });
 } else {
   connection(false);
   message('Open the full local launch URL printed by gotohp-rs.');

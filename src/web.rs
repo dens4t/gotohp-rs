@@ -7,7 +7,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Multipart, Query, Request, State},
-    http::{HeaderValue, StatusCode},
+    http::{HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{
         IntoResponse, Response, Sse,
@@ -24,13 +24,15 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use subtle::ConstantTimeEq;
 use tempfile::TempDir;
-use tokio::{io::AsyncWriteExt, sync::Mutex};
+use tokio::{io::AsyncWriteExt, sync::Mutex, time::Instant};
 
 const HTML: &str = include_str!("../web/index.html");
 const CSS: &str = include_str!("../web/style.css");
 const JS: &str = include_str!("../web/app.js");
 const SPOOL_LIMIT: u64 = 64 * 1024 * 1024 * 1024;
+const MAX_PASSWORD_BYTES: usize = 256;
 
 #[derive(Clone)]
 struct App {
@@ -41,8 +43,52 @@ struct App {
     host: String,
     origin: String,
     token: String,
+    access: Arc<BrowserAccess>,
     updates: tokio::sync::watch::Sender<u64>,
     shutdown: tokio_util::sync::CancellationToken,
+}
+
+struct BrowserAccess {
+    password: [u8; MAX_PASSWORD_BYTES + 2],
+    cookie_name: String,
+    session: String,
+    next_attempt: Mutex<Instant>,
+}
+
+impl BrowserAccess {
+    fn new(password: &str, port: u16) -> Result<Self> {
+        Ok(Self {
+            password: password_bytes(password)
+                .context("GOTOHP_WEB_PASSWORD must be 1–256 UTF-8 bytes")?,
+            cookie_name: format!("gotohp_access_{port}"),
+            session: random_hex::<32>()?,
+            next_attempt: Mutex::new(Instant::now()),
+        })
+    }
+
+    fn authorized(&self, headers: &axum::http::HeaderMap) -> bool {
+        headers
+            .get_all(header::COOKIE)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(';'))
+            .filter_map(|pair| pair.trim().split_once('='))
+            .any(|(name, value)| {
+                name == self.cookie_name
+                    && bool::from(value.as_bytes().ct_eq(self.session.as_bytes()))
+            })
+    }
+}
+
+fn password_bytes(password: &str) -> Option<[u8; MAX_PASSWORD_BYTES + 2]> {
+    let len = password.len();
+    if !(1..=MAX_PASSWORD_BYTES).contains(&len) {
+        return None;
+    }
+    let mut bytes = [0; MAX_PASSWORD_BYTES + 2];
+    bytes[..2].copy_from_slice(&(len as u16).to_be_bytes());
+    bytes[2..len + 2].copy_from_slice(password.as_bytes());
+    Some(bytes)
 }
 
 struct Run {
@@ -69,7 +115,18 @@ impl IntoResponse for WebError {
 
 pub async fn serve(config: PathBuf, port: u16, open: bool) -> Result<()> {
     let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-    let host = listener.local_addr()?.to_string();
+    let address = listener.local_addr()?;
+    let host = address.to_string();
+    let access = {
+        let password = match std::env::var("GOTOHP_WEB_PASSWORD") {
+            Ok(password) => password,
+            Err(std::env::VarError::NotPresent) => "123456".into(),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                anyhow::bail!("GOTOHP_WEB_PASSWORD must be valid UTF-8")
+            }
+        };
+        Arc::new(BrowserAccess::new(&password, address.port())?)
+    };
     let origin = format!("http://{host}");
     let token = random_hex::<32>()?;
     let url = format!("{origin}/#{token}");
@@ -85,6 +142,7 @@ pub async fn serve(config: PathBuf, port: u16, open: bool) -> Result<()> {
         host,
         origin,
         token,
+        access,
         updates: tokio::sync::watch::channel(0).0,
         shutdown: Default::default(),
     };
@@ -108,6 +166,10 @@ pub async fn serve(config: PathBuf, port: u16, open: bool) -> Result<()> {
 
 fn router(app: App) -> Router {
     let api = Router::new()
+        .route(
+            "/api/unlock",
+            post(unlock).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/api/worker-recommendation", get(worker_recommendation))
         .route("/api/upload-speed", post(upload_speed))
         .route("/api/settings", get(settings).post(save_settings))
@@ -206,7 +268,44 @@ async fn authorize(State(app): State<App>, request: Request, next: Next) -> Resp
     if token != Some(&app.token) || !valid_origin {
         return StatusCode::FORBIDDEN.into_response();
     }
+    if request.uri().path() != "/api/unlock" && !app.access.authorized(headers) {
+        return WebError(
+            StatusCode::UNAUTHORIZED,
+            anyhow::anyhow!("Unlock the upload desk first"),
+        )
+        .into_response();
+    }
     next.run(request).await
+}
+
+#[derive(Deserialize)]
+struct Unlock {
+    password: String,
+}
+
+async fn unlock(State(app): State<App>, Json(input): Json<Unlock>) -> WebResult<impl IntoResponse> {
+    let mut next_attempt = app.access.next_attempt.lock().await;
+    let now = Instant::now();
+    if now < *next_attempt {
+        return Err(WebError(
+            StatusCode::TOO_MANY_REQUESTS,
+            anyhow::anyhow!("Wait a moment before trying again"),
+        ));
+    }
+    if !password_bytes(&input.password)
+        .is_some_and(|password| bool::from(password.ct_eq(&app.access.password)))
+    {
+        *next_attempt = now + Duration::from_secs(2);
+        return Err(WebError(
+            StatusCode::UNAUTHORIZED,
+            anyhow::anyhow!("Incorrect password"),
+        ));
+    }
+    let cookie = format!(
+        "{}={}; Path=/api; HttpOnly; SameSite=Strict",
+        app.access.cookie_name, app.access.session
+    );
+    Ok((StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie)]))
 }
 
 async fn settings(State(app): State<App>) -> WebResult<Json<Value>> {
@@ -619,6 +718,9 @@ mod tests {
             host,
             origin: origin.clone(),
             token: "test-session".into(),
+            access: Arc::new(
+                BrowserAccess::new("test-password", listener.local_addr().unwrap().port()).unwrap(),
+            ),
             updates: tokio::sync::watch::channel(0).0,
             shutdown: Default::default(),
         };
@@ -656,8 +758,50 @@ mod tests {
             .send()
             .await
             .unwrap();
+        assert_eq!(response.status(), 401);
+        let unlock = || {
+            client
+                .post(format!("{origin}/api/unlock"))
+                .header("origin", &origin)
+                .header("x-session-token", "test-session")
+                .header("content-type", "application/json")
+        };
+        let response = unlock()
+            .body(r#"{"password":"test-password"}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 204);
+        let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
+        let cookie = set_cookie.split(';').next().unwrap();
+        let response = client
+            .get(&url)
+            .header("x-session-token", "test-session")
+            .header("cookie", cookie)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.status(), 200);
         assert!(response.headers().contains_key("content-security-policy"));
+        assert_eq!(
+            unlock()
+                .body(r#"{"password":"wrong"}"#)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            unlock()
+                .body(r#"{"password":"wrong"}"#)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            429
+        );
         server.abort();
     }
 }

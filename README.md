@@ -24,7 +24,7 @@ Choose your binary from [Releases](../../releases) or [build from source](#build
 
 GitHub Actions builds and tests these binaries and publishes a SHA-256 checksum for each. On macOS and Linux, run `chmod +x <downloaded-file>` before launching it. macOS binaries are not signed or notarized.
 
-1. **Open the desk.** Run `gotohp-rs` with no arguments to open your browser. On a headless machine, use `gotohp-rs serve --no-open`.
+1. **Open the desk.** Run `gotohp-rs` with no arguments to open your browser. On a headless machine, use `gotohp-rs serve --no-open`. With the full launch URL, enter the default desk password `123456` unless you set your own.
 2. **Choose an account.** The app reads an existing `gotohp.config` if available. Otherwise, open **Account** to import a compatible gotohp credential or use the Google Embedded Setup flow when accepted by Google.
 3. **Upload.** Pick or drop media, adjust **Settings**, and press **Start upload**. The tab title shows batch progress, even when you switch tabs. Click **Notify on finish** and grant browser permission to get a completion summary. Keep the desk open; notifications are sent by the page. The Windows native picker reads files directly; browser-only selection stages files locally first.
 
@@ -38,6 +38,8 @@ gotohp-rs upload ./photos --recursive --album AUTO --use-quota --json
 ```
 
 Use a fixed port such as `gotohp-rs serve --port 8787` if you want the browser to remember notification permission and your opt-in across restarts. Browsers store them per origin, including the port.
+
+Set `GOTOHP_WEB_PASSWORD` in the environment of the machine running gotohp-rs to replace the default, then restart the app. The password is only for the browser desk; CLI uploads do not use it. Browsers unlock for the current server run, and restarting the app invalidates old browser sessions.
 
 Use `gotohp-rs creds add -` to pass a credential via standard input. Use `--config PATH` to select a different settings file. The CLI reads saved accounts from that file and takes upload options from the command line.
 

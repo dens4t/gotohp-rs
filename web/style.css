@@ -26,4 +26,5 @@ dialog{width:min(600px,calc(100% - 36px));max-height:calc(100% - 36px);backgroun
 .worker-guide{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px 12px;align-items:end;margin:16px 0 0;padding:8px 12px 12px;border:var(--rule)}.worker-guide legend{font:700 .73rem var(--mono);text-transform:uppercase;padding:0 6px}.worker-guide p{grid-column:1/-1;margin:0;font-size:.82rem;line-height:1.4;color:var(--muted)}
 .notification-toggle{margin-left:auto;min-height:30px;padding:0 7px;font-size:.67rem}.notification-toggle[aria-pressed=true]{background:var(--yellow)}.edition{align-items:center;flex-wrap:wrap}
 .worker-buttons{display:flex;gap:6px;flex-wrap:wrap}.worker-buttons button{font-size:.7rem;padding-inline:9px}
+#unlock-dialog{width:min(430px,calc(100% - 36px))}#unlock-form .primary{margin-top:14px}#unlock-dialog .dialog-body>p{font-size:.9rem;line-height:1.45}
 @media(max-width:450px){.worker-guide{grid-template-columns:1fr}}

@@ -45,6 +45,17 @@
   </div>
   <input id="file-input" type="file" multiple hidden>
   <input id="folder-input" type="file" webkitdirectory multiple hidden>
+  <dialog id="unlock-dialog" aria-labelledby="unlock-title">
+    <header class="panel-title">DESK / ACCESS</header>
+    <section class="dialog-body"><h2 id="unlock-title">UNLOCK.</h2>
+      <p>Enter the password to open this upload desk.</p>
+      <form id="unlock-form">
+        <label>Desk password <input name="password" type="password" autocomplete="current-password" maxlength="256" required autofocus></label>
+        <p class="form-error" id="unlock-error" role="status" hidden></p>
+        <button class="primary" type="submit">Unlock desk <span aria-hidden="true">↗</span></button>
+      </form>
+    </section>
+  </dialog>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <header class="panel-title"><span>DESK / CONFIGURATION</span><button type="button" data-close="settings-dialog" aria-label="Close settings">×</button></header>
     <section class="dialog-body"><h2 id="settings-title">SETTINGS.</h2>
