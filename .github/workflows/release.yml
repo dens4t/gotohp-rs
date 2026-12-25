@@ -4,12 +4,16 @@ on:
   push:
     tags: ['v*.*.*']
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing release tag to rebuild (leave blank for a build-only run)
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -33,7 +37,7 @@ jobs:
             runner: macos-15-intel
             target: x86_64-apple-darwin
           - platform: macos-arm64
-            runner: macos-15
+            runner: macos-26
             target: aarch64-apple-darwin
           - platform: linux-x64
             runner: ubuntu-24.04
@@ -51,6 +55,7 @@ jobs:
             linker_env: CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc
             runner_env: CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUNNER=qemu-arm -L /usr/arm-linux-gnueabihf
     env:
+      RELEASE_TAG: ${{ inputs.release_tag || (github.ref_type == 'tag' && github.ref_name) || '' }}
       TARGET: ${{ matrix.target }}
       RUST_VERSION: '1.95.0'
       CARGO_PROFILE_RELEASE_LTO: thin
@@ -58,12 +63,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.ref }}
           persist-credentials: false
 
       - name: Check release tag matches the package version
-        if: github.ref_type == 'tag'
+        if: inputs.release_tag || github.ref_type == 'tag'
         shell: bash
-        run: grep -Fx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
+          grep -Fx "version = \"${RELEASE_TAG#v}\"" Cargo.toml
 
       - name: Build and test on Windows or macOS
         if: runner.os != 'Linux'
@@ -120,7 +128,7 @@ jobs:
 
   publish:
     name: Publish GitHub release
-    if: github.ref_type == 'tag'
+    if: inputs.release_tag || github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -134,12 +142,16 @@ jobs:
       - name: Verify and publish all platforms
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
           cd dist
           sha256sum --check ./*.sha256
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json url --jq .url; then
+            exit 0
+          fi
           release_flags=()
-          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+          if [[ "$RELEASE_TAG" == *-* ]]; then
             release_flags+=(--prerelease --latest=false)
           fi
-          gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "gotohp-rs $GITHUB_REF_NAME" "${release_flags[@]}"
+          gh release create "$RELEASE_TAG" ./* --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --generate-notes --title "gotohp-rs $RELEASE_TAG" "${release_flags[@]}"
