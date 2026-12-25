@@ -1,8 +1,8 @@
-use crate::{config::Options, photos::Photos};
+use crate::{config::Options, photos::Photos, queue::Batch};
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{Datelike, Local, NaiveDate, TimeZone};
 use regex_lite::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -18,12 +18,16 @@ use std::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Source {
+    #[serde(with = "crate::queue::native_path")]
     pub path: PathBuf,
     pub display: String,
+    #[serde(with = "crate::queue::native_path")]
     pub album_dir: PathBuf,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<(i64, u32)>,
     pub staged: bool,
 }
 
@@ -73,21 +77,33 @@ pub struct Summary {
     pub total_bytes: u64,
     pub sent: u64,
     pub processed_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub carried: Option<CarriedFailures>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previously_confirmed: Option<usize>,
     pub message: String,
+}
+
+#[derive(Clone, Serialize)]
+pub struct CarriedFailures {
+    pub count: usize,
+    pub bytes: u64,
 }
 
 #[derive(Default)]
 struct Ledger {
     rows: Vec<Row>,
     summary: Summary,
+    failed: BTreeMap<usize, Source>,
 }
 
 pub struct Job {
     ledger: Mutex<Ledger>,
     pub events: watch::Sender<u64>,
     pub cancel: CancellationToken,
-    failed: Mutex<Vec<Source>>,
 }
+
+pub type FailedUploads = Vec<(Row, Source)>;
 
 impl Job {
     pub fn new(phase: &'static str) -> Arc<Self> {
@@ -108,7 +124,6 @@ impl Job {
             }),
             events: watch::channel(0).0,
             cancel: CancellationToken::new(),
-            failed: Mutex::new(Vec::new()),
         })
     }
 
@@ -141,15 +156,53 @@ impl Job {
         )
     }
 
-    pub fn failed_sources(&self) -> Vec<Source> {
-        self.failed.lock().unwrap().clone()
+    pub fn failed_page(&self, offset: usize, limit: usize) -> (Summary, Vec<Row>) {
+        let ledger = self.ledger.lock().unwrap();
+        let rows = ledger
+            .failed
+            .keys()
+            .skip(offset)
+            .take(limit)
+            .map(|&id| ledger.rows[id].clone())
+            .collect();
+        (ledger.summary.clone(), rows)
     }
 
-    fn start(&self, files: &[Source]) {
+    pub fn retry_batch(&self, id: Option<usize>) -> (Vec<Source>, FailedUploads) {
+        let ledger = self.ledger.lock().unwrap();
+        let mut selected = Vec::new();
+        let mut remaining = Vec::new();
+        for (&index, source) in &ledger.failed {
+            if id.is_none_or(|id| id == index) {
+                selected.push(source.clone());
+            } else {
+                remaining.push((ledger.rows[index].clone(), source.clone()));
+            }
+        }
+        (selected, remaining)
+    }
+
+    fn start(
+        &self,
+        files: &[Source],
+        remaining: FailedUploads,
+        previously_confirmed: Option<usize>,
+    ) {
         let mut ledger = self.ledger.lock().unwrap();
-        ledger.summary.total = files.len();
-        ledger.summary.total_bytes = files.iter().map(|source| source.size).sum();
+        let remaining_bytes = remaining.iter().map(|(row, _)| row.size).sum::<u64>();
+        ledger.summary.total = files.len() + remaining.len();
+        ledger.summary.total_bytes =
+            files.iter().map(|source| source.size).sum::<u64>() + remaining_bytes;
+        ledger.summary.processed_bytes = remaining_bytes;
+        ledger.summary.failed = remaining.len();
+        if !remaining.is_empty() {
+            ledger.summary.carried = Some(CarriedFailures {
+                count: remaining.len(),
+                bytes: remaining_bytes,
+            });
+        }
         ledger.summary.phase = "uploading";
+        ledger.summary.previously_confirmed = previously_confirmed;
         ledger.rows = files
             .iter()
             .enumerate()
@@ -162,12 +215,32 @@ impl Job {
                 message: String::new(),
             })
             .collect();
+        for (mut row, source) in remaining {
+            row.id = ledger.rows.len();
+            row.sent = 0;
+            ledger.failed.insert(row.id, source);
+            ledger.rows.push(row);
+        }
         drop(ledger);
         self.notify();
     }
 
     fn update(&self, id: usize, stage: Stage, message: String) {
         let mut ledger = self.ledger.lock().unwrap();
+        Self::set_stage(&mut ledger, id, stage, message);
+        drop(ledger);
+        self.notify();
+    }
+
+    fn fail(&self, id: usize, source: &Source, message: String) {
+        let mut ledger = self.ledger.lock().unwrap();
+        ledger.failed.insert(id, source.clone());
+        Self::set_stage(&mut ledger, id, Stage::Failed, message);
+        drop(ledger);
+        self.notify();
+    }
+
+    fn set_stage(ledger: &mut Ledger, id: usize, stage: Stage, message: String) {
         let previous = ledger.rows[id].stage;
         ledger.summary.active += usize::from(stage.active());
         ledger.summary.active -= usize::from(previous.active());
@@ -184,8 +257,6 @@ impl Job {
         let row = &mut ledger.rows[id];
         row.stage = stage;
         row.message = message;
-        drop(ledger);
-        self.notify();
     }
 
     fn progress(&self, id: usize, sent: u64) {
@@ -300,6 +371,7 @@ pub fn scan(
                 display: path.display().to_string(),
                 album_dir: parent.to_path_buf(),
                 size: facts.len(),
+                modified: facts.modified().ok().map(modified_stamp),
                 staged: false,
             });
         }
@@ -308,25 +380,47 @@ pub fn scan(
 }
 
 pub async fn run(job: Arc<Job>, options: Options, photos: Photos, files: Vec<Source>) {
-    if files.is_empty() {
+    run_batch(job, options, photos, files, Vec::new(), None).await;
+}
+
+#[derive(Clone)]
+pub struct Checkpoint {
+    pub batch: Arc<Batch>,
+    pub recovering: bool,
+}
+
+pub async fn run_batch(
+    job: Arc<Job>,
+    options: Options,
+    photos: Photos,
+    files: Vec<Source>,
+    remaining: FailedUploads,
+    checkpoint: Option<Checkpoint>,
+) {
+    if files.is_empty() && checkpoint.is_none() {
         job.phase(
             "finished",
             "No eligible photos or videos in this selection.".into(),
         );
         return;
     }
-    job.start(&files);
+    let previously_confirmed = checkpoint.as_ref().and_then(|checkpoint| {
+        let status = checkpoint.batch.status();
+        (status.total > status.pending).then_some(status.total - status.pending)
+    });
+    job.start(&files, remaining, previously_confirmed);
     let files: Arc<[Source]> = files.into();
     let mut tasks = tokio::task::JoinSet::new();
     let next = Arc::new(AtomicUsize::new(0));
     let photos = Arc::new(photos);
     for _ in 0..usize::from(options.threads).min(files.len()) {
-        let (job, options, files, next, photos) = (
+        let (job, options, files, next, photos, checkpoint) = (
             job.clone(),
             options.clone(),
             files.clone(),
             next.clone(),
             photos.clone(),
+            checkpoint.clone(),
         );
         tasks.spawn(async move {
             let mut confirmed = Vec::new();
@@ -338,7 +432,7 @@ pub async fn run(job: Arc<Job>, options: Options, photos: Photos, files: Vec<Sou
                 let Some(file) = files.get(id) else {
                     break;
                 };
-                match upload_one(&job, &photos, &options, file, id).await {
+                match upload_one(&job, &photos, &options, file, id, checkpoint.as_ref()).await {
                     Ok((key, duplicate, message)) => {
                         job.update(
                             id,
@@ -349,7 +443,7 @@ pub async fn run(job: Arc<Job>, options: Options, photos: Photos, files: Vec<Sou
                             },
                             message,
                         );
-                        if !options.album.trim().is_empty() {
+                        if checkpoint.is_none() && !options.album.trim().is_empty() {
                             confirmed.push((file.album_dir.clone(), key));
                         }
                     }
@@ -357,8 +451,7 @@ pub async fn run(job: Arc<Job>, options: Options, photos: Photos, files: Vec<Sou
                         job.update(id, Stage::Cancelled, format!("{error:#}"));
                     }
                     Err(error) => {
-                        job.failed.lock().unwrap().push(file.clone());
-                        job.update(id, Stage::Failed, format!("{error:#}"));
+                        job.fail(id, file, format!("{error:#}"));
                     }
                 }
             }
@@ -381,6 +474,17 @@ pub async fn run(job: Arc<Job>, options: Options, photos: Photos, files: Vec<Sou
             Err(error) => errors.push(format!("Upload worker stopped: {error}")),
         }
     }
+    if let Some(checkpoint) = &checkpoint
+        && !options.album.trim().is_empty()
+        && checkpoint.batch.status().pending == 0
+    {
+        for (folder, key) in checkpoint.batch.confirmed_albums() {
+            albums
+                .entry(if auto { folder } else { PathBuf::new() })
+                .or_default()
+                .push(key);
+        }
+    }
     if job.cancel.is_cancelled() {
         for id in next.load(Ordering::Relaxed)..files.len() {
             job.update(id, Stage::Cancelled, String::new());
@@ -391,7 +495,7 @@ pub async fn run(job: Arc<Job>, options: Options, photos: Photos, files: Vec<Sou
     if !albums.is_empty() {
         job.phase("albums", "Organizing confirmed media into albums.".into());
     }
-    for (folder, mut keys) in albums {
+    for (group, (folder, mut keys)) in albums.into_iter().enumerate() {
         keys.sort_unstable();
         keys.dedup();
         let name = if auto {
@@ -402,12 +506,20 @@ pub async fn run(job: Arc<Job>, options: Options, photos: Photos, files: Vec<Sou
         } else {
             options.album.trim()
         };
-        if let Err(error) = job
-            .cancel
-            .run_until_cancelled(photos.album(name, &keys))
-            .await
-            .unwrap_or(Ok(()))
-        {
+        let saved = checkpoint
+            .as_ref()
+            .map(|checkpoint| (&checkpoint.batch, group));
+        let album = photos.album(name, &keys, saved, &job.cancel);
+        let result = if saved.is_some() {
+            // If album creation is in flight, finish saving its key before stopping.
+            album.await
+        } else {
+            job.cancel
+                .run_until_cancelled(album)
+                .await
+                .unwrap_or(Ok(()))
+        };
+        if let Err(error) = result {
             errors.push(format!("Album {name}: {error:#}"));
         }
         if job.cancel.is_cancelled() {
@@ -421,7 +533,16 @@ pub async fn run(job: Arc<Job>, options: Options, photos: Photos, files: Vec<Sou
         } else {
             "error"
         },
-        errors.join("\n"),
+        if errors.is_empty()
+            && checkpoint
+                .as_ref()
+                .is_some_and(|checkpoint| checkpoint.batch.status().pending > 0)
+            && !options.album.trim().is_empty()
+        {
+            "Album changes are saved for when all files in the batch are confirmed.".into()
+        } else {
+            errors.join("\n")
+        },
     );
 }
 
@@ -431,6 +552,7 @@ async fn upload_one(
     options: &Options,
     file: &Source,
     id: usize,
+    checkpoint: Option<&Checkpoint>,
 ) -> Result<(String, bool, String)> {
     job.update(id, Stage::Hashing, String::new());
     let name_path = if file.staged {
@@ -449,14 +571,25 @@ async fn upload_one(
     let (path, cancel) = (file.path.clone(), job.cancel.clone());
     let (hash, size, modified) =
         tokio::task::spawn_blocking(move || fingerprint(&path, &cancel)).await??;
+    if checkpoint.is_some_and(|checkpoint| checkpoint.recovering) && !file.staged {
+        ensure!(
+            size == file.size
+                && file
+                    .modified
+                    .is_none_or(|saved| saved == modified_stamp(modified)),
+            "The local file changed after this batch was scanned. Select it in a new batch to upload the changed file."
+        );
+    }
     let timestamp =
         timestamp.unwrap_or_else(|| chrono::DateTime::<chrono::Utc>::from(modified).timestamp());
     let mut warning = String::new();
-    if !options.force {
+    let recovering = checkpoint.is_some_and(|checkpoint| checkpoint.recovering);
+    if !options.force || recovering {
         job.update(id, Stage::Checking, String::new());
         match cancellable(job, photos.find(&hash)).await {
             Ok(Some(key)) => {
                 verify_file(file, size, modified).await?;
+                save_confirmation(checkpoint, file, &key).await?;
                 let message = cleanup(
                     job,
                     options,
@@ -469,6 +602,9 @@ async fn upload_one(
                 return Ok((key, true, message));
             }
             Ok(None) => {}
+            Err(error) if recovering => return Err(error.context(
+                "Could not verify whether this file is already in Google Photos; it was not resent",
+            )),
             Err(error) => warning = format!("Duplicate check unavailable: {error:#}"),
         }
     }
@@ -486,11 +622,28 @@ async fn upload_one(
     job.update(id, Stage::Committing, String::new());
     // Finish an in-flight commit so cancellation cannot turn success into an unconfirmed upload.
     let key = photos.commit(token, &name, &hash, timestamp).await?;
+    save_confirmation(checkpoint, file, &key).await?;
     Ok((
         key,
         false,
         cleanup(job, options, file, size, modified, warning).await,
     ))
+}
+
+async fn save_confirmation(
+    checkpoint: Option<&Checkpoint>,
+    file: &Source,
+    key: &str,
+) -> Result<()> {
+    if let Some(checkpoint) = checkpoint {
+        let (batch, file, key) = (checkpoint.batch.clone(), file.clone(), key.to_owned());
+        tokio::task::spawn_blocking(move || batch.record(&file, key))
+            .await?
+            .context(
+                "Google confirmed this file, but the local queue could not save the confirmation",
+            )?;
+    }
+    Ok(())
 }
 
 async fn cleanup(
@@ -551,6 +704,11 @@ fn fingerprint(path: &Path, cancel: &CancellationToken) -> Result<([u8; 20], u64
     Ok((sha.finalize().into(), metadata.len(), modified))
 }
 
+fn modified_stamp(modified: SystemTime) -> (i64, u32) {
+    let timestamp = chrono::DateTime::<chrono::Utc>::from(modified);
+    (timestamp.timestamp(), timestamp.timestamp_subsec_nanos())
+}
+
 fn filename_date(path: &Path) -> Option<i64> {
     static PATTERNS: LazyLock<[Regex; 4]> = LazyLock::new(|| {
         [
@@ -593,4 +751,48 @@ fn filename_date(path: &Path) -> Option<i64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_one_preserves_other_failures_for_a_later_retry() {
+        let files: Vec<_> = ["first.jpg", "uploaded.jpg", "last.jpg"]
+            .into_iter()
+            .map(|name| Source {
+                path: name.into(),
+                display: name.into(),
+                album_dir: PathBuf::new(),
+                size: 10,
+                modified: None,
+                staged: true,
+            })
+            .collect();
+        let job = Job::new("scanning");
+        job.start(&files, Vec::new(), None);
+        job.fail(0, &files[0], "first error".into());
+        job.update(1, Stage::Done, String::new());
+        job.fail(2, &files[2], "last error".into());
+
+        let (summary, failures) = job.failed_page(1, 1);
+        assert_eq!(summary.failed, 2);
+        assert_eq!(failures[0].id, 2);
+        let (selected, remaining) = job.retry_batch(Some(2));
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].display, "last.jpg");
+
+        let retry = Job::new("scanning");
+        retry.start(&selected, remaining, None);
+        retry.update(0, Stage::Done, String::new());
+        let (summary, failures) = retry.failed_page(0, 50);
+        assert_eq!((summary.total, summary.done, summary.failed), (2, 1, 1));
+        let carried = summary.carried.unwrap();
+        assert_eq!((carried.count, carried.bytes), (1, 10));
+        assert_eq!(summary.processed_bytes, summary.total_bytes);
+        assert_eq!(failures[0].id, 1);
+        assert_eq!(failures[0].message, "first error");
+        assert_eq!(retry.retry_batch(None).0[0].display, "first.jpg");
+    }
 }

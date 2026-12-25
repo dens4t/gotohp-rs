@@ -26,7 +26,14 @@ GitHub Actions builds and tests these binaries and publishes a SHA-256 checksum 
 
 1. **Open the desk.** Run `gotohp-rs` with no arguments to open your browser. On a headless machine, use `gotohp-rs serve --no-open --port 8787`. Open the plain local URL printed in the terminal and enter the default desk password `123456` unless you set your own.
 2. **Choose an account.** The app reads an existing `gotohp.config` if available. Otherwise, open **Account** to import a compatible gotohp credential or use the Google Embedded Setup flow when accepted by Google.
-3. **Upload.** Pick or drop media, adjust **Settings**, and press **Start upload**. The tab title shows batch progress, even when you switch tabs. Click **Notify on finish** and grant browser permission to get a completion summary. Keep the desk open; notifications are sent by the page. The Windows native picker reads files directly; browser-only selection stages files locally first.
+3. **Review and upload.** Pick or drop media, open **Review selection** to check paths or remove files, then press **Start upload**. The desk shows preparation separately from the upload to Google Photos. The Windows native picker reads files directly; browser selections are copied to the upload machine first. Keep the tab open during that copy.
+4. **Check the result.** Use **Failed only** to find problems, retry one file or all failures, or download a JSON report. The tab title shows batch progress. Enable **Notify on finish** and leave the desk open if you want a browser notification with the final counts.
+
+### Resume after a restart
+
+The browser desk saves one batch beside the active config (for example, in `gotohp.config.queue`). Once the local scan or browser copy finishes, you can close the tab or restart the server. Open the desk with the same config and choose **Resume**. The desk uses the original account and album, checks Google Photos before resending any unconfirmed file, and keeps confirmed files out of the upload queue. Album changes run after all files are confirmed. If a restart occurs just after Google creates an album but before the desk saves its key, Google Photos may show an extra album.
+
+Keep files selected by local path unchanged and in the same place until the batch finishes. When resuming, the desk skips sending changed local files and lists them as failures. Browser selections occupy disk space on the upload machine until completion or **Discard queue**. If the initial copy or scan is interrupted before the batch is saved, select the source again. Discarding clears the saved queue and temporary copies without deleting original files or Google Photos media. CLI `upload` does not use the desk's saved queue.
 
 ### CLI examples
 

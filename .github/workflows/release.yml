@@ -137,5 +137,9 @@ jobs:
         run: |
           cd dist
           sha256sum --check ./*.sha256
+          release_flags=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            release_flags+=(--prerelease --latest=false)
+          fi
           gh release create "$GITHUB_REF_NAME" ./* --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes --title "gotohp-rs $GITHUB_REF_NAME"
+            --verify-tag --generate-notes --title "gotohp-rs $GITHUB_REF_NAME" "${release_flags[@]}"

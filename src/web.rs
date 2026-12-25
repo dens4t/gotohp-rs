@@ -1,6 +1,7 @@
 use crate::{
     config::{Config, Options},
     photos::{Photos, prepare_credential, random_hex},
+    queue::{Batch, Store},
     upload::{self, Job, Source},
 };
 use anyhow::{Context, Result, ensure};
@@ -25,7 +26,6 @@ use std::{
     time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tempfile::TempDir;
 use tokio::{io::AsyncWriteExt, sync::Mutex, time::Instant};
 
 const HTML: &str = include_str!("../web/index.html");
@@ -38,6 +38,7 @@ const MAX_PASSWORD_BYTES: usize = 256;
 struct App {
     shared: Arc<Mutex<Run>>,
     config: Arc<Mutex<PathBuf>>,
+    store: Arc<Store>,
     staging: Arc<Mutex<()>>,
     picker: Arc<Mutex<()>>,
     host: String,
@@ -93,7 +94,7 @@ fn password_bytes(password: &str) -> Option<[u8; MAX_PASSWORD_BYTES + 2]> {
 struct Run {
     job: Arc<Job>,
     options: Option<Options>,
-    spool: Option<Arc<TempDir>>,
+    batch: Option<Arc<Batch>>,
 }
 
 #[derive(Debug)]
@@ -128,13 +129,16 @@ pub async fn serve(config: PathBuf, port: u16, open: bool) -> Result<()> {
     };
     let origin = format!("http://{host}");
     let url = format!("{origin}/");
+    let store = Arc::new(Store::open(&config)?);
+    let batch = store.load()?.map(Arc::new);
     let app = App {
         shared: Arc::new(Mutex::new(Run {
             job: Job::new("idle"),
             options: None,
-            spool: None,
+            batch,
         })),
         config: Arc::new(Mutex::new(config)),
+        store,
         staging: Arc::new(Mutex::new(())),
         picker: Arc::new(Mutex::new(())),
         host,
@@ -181,7 +185,10 @@ fn router(app: App) -> Router {
         )
         .route("/api/cancel", post(cancel))
         .route("/api/retry", post(retry))
+        .route("/api/queue/resume", post(resume))
+        .route("/api/queue/discard", post(discard))
         .route("/api/ledger", get(ledger))
+        .route("/api/failed-report", get(failed_report))
         .route("/api/events", get(events))
         .route_layer(middleware::from_fn_with_state(app.clone(), authorize));
     Router::new()
@@ -411,12 +418,16 @@ async fn configured(app: &App) -> Result<(Options, Photos)> {
     Ok((options, photos))
 }
 
-fn publish(app: &App, run: &mut Run, job: Arc<Job>, options: Options, spool: Option<Arc<TempDir>>) {
+fn publish(app: &App, run: &mut Run, job: Arc<Job>, options: Options, batch: Option<Arc<Batch>>) {
     *run = Run {
         job,
         options: Some(options),
-        spool,
+        batch,
     };
+    update_desk(app);
+}
+
+fn update_desk(app: &App) {
     app.updates
         .send_modify(|version| *version = version.wrapping_add(1));
 }
@@ -428,6 +439,16 @@ fn busy() -> WebError {
     )
 }
 
+fn require_empty_queue(run: &Run) -> WebResult<()> {
+    if run.batch.is_some() {
+        return Err(WebError(
+            StatusCode::CONFLICT,
+            anyhow::anyhow!("Resume or discard the saved batch before starting another upload."),
+        ));
+    }
+    Ok(())
+}
+
 async fn start(State(app): State<App>, Json(body): Json<Start>) -> WebResult<StatusCode> {
     if body.paths.is_empty() {
         return Err(anyhow::anyhow!("Choose files or folders first").into());
@@ -437,33 +458,58 @@ async fn start(State(app): State<App>, Json(body): Json<Start>) -> WebResult<Sta
     if run.job.is_running() {
         return Err(busy());
     }
+    require_empty_queue(&run)?;
     let (options, photos) = configured(&app).await?;
     let job = Job::new("scanning");
     publish(&app, &mut run, job.clone(), options.clone(), None);
+    let app = app.clone();
     tokio::spawn(async move {
-        let (scan_options, cancel) = (options.clone(), job.cancel.clone());
-        match tokio::task::spawn_blocking(move || upload::scan(body.paths, &scan_options, &cancel))
-            .await
-        {
-            Ok(Ok(files)) => upload::run(job, options, photos, files).await,
-            result => {
-                let message = match result {
-                    Ok(Err(error)) => format!("{error:#}"),
-                    Err(error) => error.to_string(),
-                    _ => unreachable!(),
-                };
-                job.phase(
-                    if job.cancel.is_cancelled() {
-                        "cancelled"
-                    } else {
-                        "error"
-                    },
-                    message,
-                );
-            }
+        if let Err(error) = scan_and_run(&app, job.clone(), options, photos, body.paths).await {
+            job.phase(
+                if job.cancel.is_cancelled() {
+                    "cancelled"
+                } else {
+                    "error"
+                },
+                format!("{error:#}"),
+            );
         }
     });
     Ok(StatusCode::ACCEPTED)
+}
+
+async fn scan_and_run(
+    app: &App,
+    job: Arc<Job>,
+    options: Options,
+    photos: Photos,
+    paths: Vec<PathBuf>,
+) -> Result<()> {
+    let (scan_options, cancel) = (options.clone(), job.cancel.clone());
+    let files = tokio::task::spawn_blocking(move || {
+        let paths = paths
+            .into_iter()
+            .map(std::path::absolute)
+            .collect::<std::io::Result<Vec<_>>>()?;
+        upload::scan(paths, &scan_options, &cancel)
+    })
+    .await??;
+    if files.is_empty() {
+        upload::run(job, options, photos, files).await;
+        return Ok(());
+    }
+    ensure!(!job.cancel.is_cancelled(), "Upload cancelled");
+    let (store, saved_options, saved_files) = (app.store.clone(), options.clone(), files.clone());
+    let batch = Arc::new(
+        tokio::task::spawn_blocking(move || store.save(saved_options, saved_files, None)).await??,
+    );
+    app.shared.lock().await.batch = Some(batch.clone());
+    let checkpoint = upload::Checkpoint {
+        batch,
+        recovering: false,
+    };
+    run_saved(app, job, options, photos, files, Vec::new(), checkpoint).await;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -491,16 +537,18 @@ fn relative_path(name: &str) -> Result<PathBuf> {
 
 async fn spool(State(app): State<App>, mut multipart: Multipart) -> WebResult<StatusCode> {
     let _staging = app.staging.try_lock().map_err(|_| busy())?;
-    if app.shared.lock().await.job.is_running() {
-        return Err(busy());
+    {
+        let run = app.shared.lock().await;
+        if run.job.is_running() {
+            return Err(busy());
+        }
+        require_empty_queue(&run)?;
     }
     let (options, photos) = configured(&app).await?;
-    let directory = Arc::new(
-        tempfile::Builder::new()
-            .prefix("gotohp-input-")
-            .tempdir()
-            .context("Create temporary upload directory")?,
-    );
+    let directory = app
+        .store
+        .stage()
+        .context("Create upload staging directory")?;
     let mut files = Vec::new();
     let mut seen = HashSet::new();
     let mut count = 0usize;
@@ -561,72 +609,216 @@ async fn spool(State(app): State<App>, mut multipart: Multipart) -> WebResult<St
             size += chunk.len() as u64;
         }
         out.flush().await.context("Flush staged file")?;
-        if let Some(modified) = descriptor
+        let file = out.into_inner().into_std().await;
+        let modified = descriptor
             .modified
-            .and_then(|ms| std::time::UNIX_EPOCH.checked_add(Duration::from_millis(ms)))
-        {
-            let times = std::fs::FileTimes::new().set_modified(modified);
-            let file = out.into_inner().into_std().await;
-            tokio::task::spawn_blocking(move || file.set_times(times))
-                .await
-                .context("Set staged timestamp")?
-                .context("Preserve file timestamp")?;
-        }
+            .and_then(|ms| std::time::UNIX_EPOCH.checked_add(Duration::from_millis(ms)));
+        tokio::task::spawn_blocking(move || {
+            if let Some(modified) = modified {
+                file.set_times(std::fs::FileTimes::new().set_modified(modified))?;
+            }
+            file.sync_all()
+        })
+        .await
+        .context("Sync staged file")?
+        .context("Save staged file")?;
         files.push(Source {
             path,
             display: descriptor.path,
             album_dir: parent.to_path_buf(),
             size,
+            modified: None,
             staged: true,
         });
     }
-    let mut run = app.shared.lock().await;
     if app.shutdown.is_cancelled() {
         return Err(anyhow::anyhow!("Local server is shutting down").into());
     }
+    let job = Job::new("scanning");
+    let mut run = app.shared.lock().await;
+    if files.is_empty() {
+        publish(&app, &mut run, job.clone(), options.clone(), None);
+        tokio::spawn(upload::run(job, options, photos, files));
+        return Ok(StatusCode::ACCEPTED);
+    }
+    // Keep manifest creation and publication together even if the browser disconnects.
+    let batch = Arc::new(
+        app.store
+            .save(options.clone(), files.clone(), Some(directory))?,
+    );
+    publish(
+        &app,
+        &mut run,
+        job.clone(),
+        options.clone(),
+        Some(batch.clone()),
+    );
+    let checkpoint = upload::Checkpoint {
+        batch,
+        recovering: false,
+    };
+    let app = app.clone();
+    tokio::spawn(async move {
+        run_saved(&app, job, options, photos, files, Vec::new(), checkpoint).await
+    });
+    Ok(StatusCode::ACCEPTED)
+}
+
+async fn run_saved(
+    app: &App,
+    job: Arc<Job>,
+    options: Options,
+    photos: Photos,
+    files: Vec<Source>,
+    remaining: upload::FailedUploads,
+    checkpoint: upload::Checkpoint,
+) {
+    let batch = checkpoint.batch.clone();
+    upload::run_batch(
+        job.clone(),
+        options,
+        photos,
+        files,
+        remaining,
+        Some(checkpoint),
+    )
+    .await;
+    let (summary, _) = job.snapshot(0, 0);
+    if summary.phase != "finished" || summary.failed != 0 || batch.status().pending != 0 {
+        return;
+    }
+    let mut run = app.shared.lock().await;
+    if Arc::ptr_eq(&run.job, &job) && run.batch.is_some() {
+        match app.store.discard() {
+            Ok(()) => {
+                run.batch = None;
+                update_desk(app);
+            }
+            Err(error) => job.phase(
+                "error",
+                format!("Upload complete, but the saved batch could not be cleared: {error:#}"),
+            ),
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct Retry {
+    job_id: Option<String>,
+    id: Option<usize>,
+}
+
+async fn retry(State(app): State<App>, body: Option<Json<Retry>>) -> WebResult<StatusCode> {
+    let request = body.map(|Json(request)| request).unwrap_or_default();
+    let _staging = app.staging.try_lock().map_err(|_| busy())?;
+    let mut run = app.shared.lock().await;
+    if run.job.is_running() {
+        return Err(busy());
+    }
+    let (summary, _) = run.job.snapshot(0, 0);
+    if request
+        .job_id
+        .as_ref()
+        .is_some_and(|id| id != &summary.job_id)
+        || (request.id.is_some() && request.job_id.is_none())
+    {
+        return Err(WebError(
+            StatusCode::CONFLICT,
+            anyhow::anyhow!("The upload has changed. Review the latest ledger and try again."),
+        ));
+    }
+    let (files, remaining) = run.job.retry_batch(request.id);
+    if files.is_empty() {
+        return Err(anyhow::anyhow!("No failed files to retry").into());
+    }
+    let options = run.options.clone().context("No previous upload options")?;
+    let batch = run
+        .batch
+        .clone()
+        .context("This upload batch is no longer saved")?;
+    let credential =
+        Config::load(&app.config.lock().await)?.credential(options.account.as_deref())?;
+    let photos = Photos::new(&credential, &options)?;
     let job = Job::new("scanning");
     publish(
         &app,
         &mut run,
         job.clone(),
         options.clone(),
-        Some(directory),
+        Some(batch.clone()),
     );
-    spawn_staged(app.clone(), job, options, photos, files);
+    let checkpoint = upload::Checkpoint {
+        batch,
+        recovering: true,
+    };
+    let app = app.clone();
+    tokio::spawn(async move {
+        run_saved(&app, job, options, photos, files, remaining, checkpoint).await
+    });
     Ok(StatusCode::ACCEPTED)
 }
 
-fn spawn_staged(app: App, job: Arc<Job>, options: Options, photos: Photos, files: Vec<Source>) {
-    tokio::spawn(async move {
-        upload::run(job.clone(), options, photos, files).await;
-        if job.failed_sources().is_empty() {
-            let mut run = app.shared.lock().await;
-            if Arc::ptr_eq(&run.job, &job) {
-                run.spool.take();
-            }
-        }
-    });
+#[derive(Deserialize)]
+struct QueueAction {
+    job_id: String,
 }
 
-async fn retry(State(app): State<App>) -> WebResult<StatusCode> {
-    let _staging = app.staging.try_lock().map_err(|_| busy())?;
-    let mut run = app.shared.lock().await;
+fn saved_batch(run: &Run, action: QueueAction) -> WebResult<Arc<Batch>> {
     if run.job.is_running() {
         return Err(busy());
     }
-    let files = run.job.failed_sources();
-    if files.is_empty() {
-        return Err(anyhow::anyhow!("No failed files to retry").into());
+    let (summary, _) = run.job.snapshot(0, 0);
+    if summary.job_id != action.job_id {
+        return Err(WebError(
+            StatusCode::CONFLICT,
+            anyhow::anyhow!("The batch changed. Review the latest queue and try again."),
+        ));
     }
-    let options = run.options.clone().context("No previous upload options")?;
-    let credential =
-        Config::load(&app.config.lock().await)?.credential(options.account.as_deref())?;
+    run.batch
+        .clone()
+        .context("No saved upload batch")
+        .map_err(Into::into)
+}
+
+async fn resume(State(app): State<App>, Json(action): Json<QueueAction>) -> WebResult<StatusCode> {
+    let _staging = app.staging.try_lock().map_err(|_| busy())?;
+    let mut run = app.shared.lock().await;
+    let batch = saved_batch(&run, action)?;
+    let mut options = batch.options().clone();
+    let config = Config::load(&app.config.lock().await)?;
+    options.proxy = config.preferences()?.proxy;
+    options.validate()?;
+    let credential = config.credential(options.account.as_deref())?;
     let photos = Photos::new(&credential, &options)?;
+    let files = batch.pending();
     let job = Job::new("scanning");
-    let spool = run.spool.clone();
-    publish(&app, &mut run, job.clone(), options.clone(), spool);
-    spawn_staged(app.clone(), job, options, photos, files);
+    publish(
+        &app,
+        &mut run,
+        job.clone(),
+        options.clone(),
+        Some(batch.clone()),
+    );
+    let checkpoint = upload::Checkpoint {
+        batch,
+        recovering: true,
+    };
+    let app = app.clone();
+    tokio::spawn(async move {
+        run_saved(&app, job, options, photos, files, Vec::new(), checkpoint).await
+    });
     Ok(StatusCode::ACCEPTED)
+}
+
+async fn discard(State(app): State<App>, Json(action): Json<QueueAction>) -> WebResult<StatusCode> {
+    let _staging = app.staging.try_lock().map_err(|_| busy())?;
+    let mut run = app.shared.lock().await;
+    saved_batch(&run, action)?;
+    app.store.discard()?;
+    run.batch = None;
+    run.options = None;
+    update_desk(&app);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn cancel(State(app): State<App>) -> StatusCode {
@@ -638,11 +830,49 @@ async fn cancel(State(app): State<App>) -> StatusCode {
 struct Page {
     #[serde(default)]
     offset: usize,
+    #[serde(default)]
+    failed: bool,
 }
 
 async fn ledger(State(app): State<App>, Query(page): Query<Page>) -> Json<Value> {
-    let (summary, rows) = app.shared.lock().await.job.snapshot(page.offset, 50);
-    Json(json!({"summary": summary, "rows": rows}))
+    let (job, batch) = {
+        let run = app.shared.lock().await;
+        (run.job.clone(), run.batch.clone())
+    };
+    let (summary, rows) = if page.failed {
+        job.failed_page(page.offset, 50)
+    } else {
+        job.snapshot(page.offset, 50)
+    };
+    Json(
+        json!({"summary": summary, "rows": rows, "saved_queue": batch.as_ref().map(|batch| batch.status())}),
+    )
+}
+
+#[derive(Deserialize)]
+struct FailedReport {
+    job_id: String,
+}
+
+async fn failed_report(
+    State(app): State<App>,
+    Query(report): Query<FailedReport>,
+) -> WebResult<impl IntoResponse> {
+    let job = app.shared.lock().await.job.clone();
+    let (summary, rows) = job.failed_page(0, usize::MAX);
+    if summary.job_id != report.job_id {
+        return Err(WebError(
+            StatusCode::CONFLICT,
+            anyhow::anyhow!("The upload has changed. Open the latest report from the desk."),
+        ));
+    }
+    Ok((
+        [(
+            header::CONTENT_DISPOSITION,
+            "attachment; filename=gotohp-failed-files.json",
+        )],
+        Json(json!({"job_id": summary.job_id, "failed": rows})),
+    ))
 }
 
 async fn events(State(app): State<App>) -> impl IntoResponse {
@@ -700,13 +930,15 @@ mod tests {
         let host = listener.local_addr().unwrap().to_string();
         let origin = format!("http://{host}");
         let temporary = tempfile::tempdir().unwrap();
+        let config = temporary.path().join("gotohp.config");
         let app = App {
             shared: Arc::new(Mutex::new(Run {
                 job: Job::new("idle"),
                 options: None,
-                spool: None,
+                batch: None,
             })),
-            config: Arc::new(Mutex::new(temporary.path().join("gotohp.config"))),
+            store: Arc::new(Store::open(&config).unwrap()),
+            config: Arc::new(Mutex::new(config)),
             staging: Arc::new(Mutex::new(())),
             picker: Arc::new(Mutex::new(())),
             host,

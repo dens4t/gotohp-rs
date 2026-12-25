@@ -1,6 +1,7 @@
 use crate::{
     config::{Options, fields, token_binding},
     protocol::*,
+    queue::Batch,
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -9,6 +10,7 @@ use prost::Message;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::sync::Mutex;
@@ -292,11 +294,23 @@ impl Photos {
             .context("Google accepted the request but returned no media key; check the library before retrying")
     }
 
-    pub async fn album(&self, name: &str, keys: &[String]) -> Result<()> {
+    pub async fn album(
+        &self,
+        name: &str,
+        keys: &[String],
+        saved: Option<(&Arc<Batch>, usize)>,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<()> {
         for (index, album) in keys.chunks(20_000).enumerate() {
+            ensure!(!cancel.is_cancelled(), "Album processing cancelled");
             let mut batches = album.chunks(500);
             let album_key = if name.starts_with("AF1Qip") && name.len() > 6 {
                 name.to_owned()
+            } else if let Some(key) = saved.and_then(|(batch, group)| batch.album_key(group, index))
+            {
+                // The creation request already placed the first chunk in this album.
+                let _ = batches.next();
+                key
             } else {
                 let title = if keys.len() > 20_000 {
                     format!("{name} ({})", index + 1)
@@ -321,13 +335,21 @@ impl Photos {
                 let bytes = self
                     .rpc("8386163679468898444", payload, true, false)
                     .await?;
-                AlbumResponse::decode(bytes.as_slice())?
+                let key = AlbumResponse::decode(bytes.as_slice())?
                     .album
                     .map(|album| album.key)
                     .filter(|key| !key.is_empty())
-                    .context("Google returned no album key")?
+                    .context("Google returned no album key")?;
+                if let Some((batch, group)) = saved {
+                    let (batch, key) = (batch.clone(), key.clone());
+                    tokio::task::spawn_blocking(move || batch.record_album(group, index, key))
+                        .await?
+                        .context("Save newly created album to the local upload queue")?;
+                }
+                key
             };
             for batch in batches {
+                ensure!(!cancel.is_cancelled(), "Album processing cancelled");
                 let payload = AddToAlbum {
                     items: batch.to_vec(),
                     album: album_key.clone(),

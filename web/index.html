@@ -4,42 +4,74 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#eeeadf">
+  <meta name="description" content="Choose photos and videos, review your selection, and track uploads to Google Photos.">
   <title>gotohp — Upload Desk</title>
-  <link rel="icon" href="data:,">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23ffda39' d='M0 0h32v32H0z'/%3E%3Cpath fill='%23171714' d='M4 16 16 4v8L8 20v4h4l8-8h8L16 28H4ZM20 4h8v8h-8z'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
+  <a class="skip-link" href="#main">Skip to upload desk</a>
   <div class="sheet">
     <header class="top">
       <a class="brand" href="/" aria-label="Gotohp upload desk"><svg viewBox="0 0 32 32" aria-hidden="true"><path d="M4 16 16 4v8L8 20v4h4l8-8h8L16 28H4Z" fill="currentColor"/><path d="M20 4h8v8h-8z" fill="currentColor"/></svg>gotohp<span>/rs</span></a>
       <span class="top-caption">Google Photos uploader</span>
       <nav aria-label="Application"><button id="accounts-open" type="button">Account</button><button id="settings-open" type="button">Settings</button></nav>
     </header>
-    <main>
+    <main id="main" tabindex="-1">
       <div class="edition"><span><i></i> <span id="connection">Connecting to local server</span></span><button id="notifications" class="notification-toggle" type="button" aria-pressed="false" hidden>Notify on finish</button><span id="version">LOCAL EDITION</span></div>
-      <div class="title"><h1>UPLOAD<br>DESK<span>.</span></h1><p>Send photos and videos to Google Photos. Track each file from selection to upload.</p></div>
+      <div class="title"><h1>UPLOAD DESK<span>.</span></h1><p>Send photos and videos to Google Photos. Track each file from selection to upload.</p></div>
       <div id="notice" role="status" hidden></div>
+      <section id="saved-queue" class="saved-queue" aria-labelledby="saved-queue-title" hidden>
+        <div>
+          <h2 id="saved-queue-title">Saved upload</h2>
+          <p id="saved-queue-detail" role="status"></p>
+        </div>
+        <div class="saved-queue-actions">
+          <button id="resume-queue" type="button" class="primary">Resume upload</button>
+          <button id="discard-queue" type="button">Discard queue</button>
+        </div>
+      </section>
       <div class="desk">
         <section class="intake" aria-labelledby="intake-title">
           <header class="panel-title"><span>01 / SOURCE</span><span id="selection-count">0 SELECTED</span></header>
           <div id="drop" class="drop">
             <svg class="drop-mark" viewBox="0 0 88 88" fill="none" aria-hidden="true"><path d="M44 4v52m-18-18 18 18 18-18M11 59v18h66V59" stroke="currentColor" stroke-width="4" stroke-linecap="square"/><path d="M5 5h13M5 5v13m78-13H70M83 5v13M5 83h13M5 83V70m78 13H70m13 0V70" stroke="currentColor" stroke-width="2"/></svg>
             <h2 id="intake-title">DROP<br>FILES HERE</h2>
-            <p>Or choose a source below.</p>
+            <p id="drop-hint">Drop files or folders, or browse below.</p>
             <div class="pickers"><button id="pick-files" type="button">Browse files</button><button id="pick-folder" type="button">Browse folder</button></div>
           </div>
-          <div class="source-foot"><span id="source-label">JPG / HEIC / RAW / VIDEO</span><button id="clear" class="text-button" type="button" hidden>Clear</button></div>
+          <div class="source-foot"><span id="source-label">JPG / HEIC / RAW / VIDEO</span><button id="clear" class="text-button" type="button" hidden>Clear selection</button></div>
+          <details id="selection-preview" class="selection-preview" hidden>
+            <summary>Review selection</summary>
+            <ul id="selection-rows" aria-label="Selected paths"></ul>
+            <div class="selection-paging" id="selection-paging" hidden><button id="selection-prev" type="button">Previous</button><span id="selection-range"></span><button id="selection-next" type="button">Next</button></div>
+          </details>
+          <div class="actions">
+            <div class="destination"><span class="small-label">Destination</span><button id="destination" class="text-button" type="button">Connect Google account</button></div>
+            <p id="start-hint" role="status" aria-atomic="true"></p>
+            <button class="primary" id="start" type="button" aria-describedby="start-hint" disabled>Start upload <span aria-hidden="true">↗</span></button>
+          </div>
         </section>
         <section class="output" aria-labelledby="queue-title">
           <header class="panel-title"><h2 id="queue-title">02 / TRANSFER LEDGER</h2><span id="phase">IDLE</span></header>
+          <section class="batch" id="batch" aria-labelledby="batch-title" hidden>
+            <div class="batch-heading"><h3 id="batch-title">Transfer progress</h3><strong id="batch-percent"></strong></div>
+            <progress id="batch-progress" max="100" aria-labelledby="batch-title"></progress>
+            <p id="batch-detail"></p>
+          </section>
+          <p id="batch-result" role="status" class="batch-result" hidden></p>
           <dl class="metrics"><div><dt>Uploaded</dt><dd id="done">00</dd></div><div><dt>Skipped</dt><dd id="skipped">00</dd></div><div><dt>Failed</dt><dd id="failed">00</dd></div></dl>
+          <div class="ledger-tools" id="ledger-tools" hidden>
+            <div class="ledger-filters" role="group" aria-label="Filter transfer files"><button id="show-all" type="button" aria-pressed="true">All files</button><button id="show-failed" type="button" aria-pressed="false">Failed only</button></div>
+            <a class="text-button" id="failed-report" hidden>Download failed report</a>
+          </div>
           <div class="table-head"><span>File / path</span><span>Size</span><span>State</span></div>
           <div id="queue" class="queue"><div id="empty" class="empty"><span aria-hidden="true">[ + ]</span><p>No files in the ledger.</p><small>Add photos or videos to start a transfer.</small></div><ul id="rows" aria-label="Transfer files"></ul></div>
           <div class="ledger-foot"><span id="transfer-meta">0 B sent</span><div id="paging" hidden><button id="prev" type="button" aria-label="Previous files">‹</button><span id="range"></span><button id="next" type="button" aria-label="Next files">›</button></div></div>
+          <div class="ledger-actions" id="ledger-actions" hidden><button id="retry" type="button" hidden>Retry all failed</button><button id="cancel" type="button" hidden>Cancel transfer</button></div>
         </section>
       </div>
-      <div class="actions"><span id="destination">No Google account selected</span><button id="retry" type="button" hidden>Retry failed</button><button id="cancel" type="button" hidden>Cancel transfer</button><button class="primary" id="start" type="button" disabled>Start upload <span aria-hidden="true">↗</span></button></div>
     </main>
     <footer><span>GOTOHP / RUST EDITION</span><span>LOCAL INTERFACE · GOOGLE PHOTOS DESTINATION</span></footer>
   </div>
@@ -51,6 +83,7 @@
       <p>Enter the password to open this upload desk.</p>
       <form id="unlock-form">
         <label>Desk password <input name="password" type="password" autocomplete="current-password" maxlength="256" required autofocus></label>
+        <button id="show-password" class="text-button" type="button" aria-pressed="false">Show password</button>
         <p class="form-error" id="unlock-error" role="status" hidden></p>
         <button class="primary" type="submit">Unlock desk <span aria-hidden="true">↗</span></button>
       </form>
@@ -63,8 +96,6 @@
         <div class="field-grid">
           <label>Upload workers <input name="upload_threads" type="number" min="1" max="32" required></label>
           <label>Album <input name="album" placeholder="Name, key or AUTO" maxlength="1024"></label>
-          <label>Exclude folder name <input name="exclude_pattern" placeholder="e.g. @eaDir" maxlength="1024"></label>
-          <label>Proxy URL <input name="proxy" type="password" autocomplete="off" placeholder="Optional" maxlength="4096"></label>
         </div>
         <fieldset class="worker-guide">
           <legend>Worker recommendation</legend>
@@ -75,13 +106,25 @@
         <div class="checks">
           <label><input name="recursive" type="checkbox"> Include subfolders</label>
           <label><input name="saver" type="checkbox"> Storage saver quality</label>
-          <label><input name="use_quota" type="checkbox"> Count against account storage</label>
-          <label><input name="force_upload" type="checkbox"> Skip duplicate check</label>
-          <label><input name="set_date_from_filename" type="checkbox"> Read date from filename</label>
-          <label><input name="disable_unsupported_files_filter" type="checkbox"> Include all file types</label>
-          <label><input name="delete_from_host" type="checkbox"> Delete original after confirmed upload or match (local paths only)</label>
-          <label id="clear-proxy-row" hidden><input name="clear_proxy" type="checkbox"> Clear saved proxy</label>
         </div>
+        <details class="account-help advanced-settings">
+          <summary>Advanced settings</summary>
+          <div class="field-grid">
+            <label>Exclude folder name <input name="exclude_pattern" placeholder="e.g. @eaDir" maxlength="1024"></label>
+            <label>Proxy URL <input name="proxy" type="password" autocomplete="off" placeholder="Optional" maxlength="4096"></label>
+          </div>
+          <div class="checks">
+            <label><input name="use_quota" type="checkbox"> Count against account storage</label>
+            <label><input name="force_upload" type="checkbox"> Skip duplicate check</label>
+            <label><input name="set_date_from_filename" type="checkbox"> Read date from filename</label>
+            <label><input name="disable_unsupported_files_filter" type="checkbox"> Include all file types</label>
+            <label id="clear-proxy-row" hidden><input name="clear_proxy" type="checkbox"> Clear saved proxy</label>
+          </div>
+          <div class="delete-setting">
+            <label><input name="delete_from_host" type="checkbox"> Delete local originals after upload or duplicate match</label>
+            <p>Applies only to files read directly from the upload machine. Deletion cannot be undone from this desk.</p>
+          </div>
+        </details>
         <p class="form-error" id="settings-error" role="status" hidden></p><button class="primary" type="submit">Save settings</button>
       </form>
     </section>
@@ -89,8 +132,14 @@
   <dialog id="accounts-dialog" aria-labelledby="accounts-title">
     <header class="panel-title"><span>DESK / DESTINATION</span><button type="button" data-close="accounts-dialog" aria-label="Close accounts">×</button></header>
     <section class="dialog-body"><h2 id="accounts-title">ACCOUNTS.</h2><ul id="account-list"></ul>
-      <form id="account-form"><p>Use an existing gotohp credential, or sign in through <a href="https://accounts.google.com/EmbeddedSetup" target="_blank" rel="noreferrer">Google Embedded Setup ↗</a> and copy your <code>oauth_token</code> cookie from your browser’s storage inspector.</p>
-        <label>Credential or cookie value <input name="value" type="password" autocomplete="off" maxlength="65536" required></label>
+      <p id="account-intro"></p>
+      <form id="account-form">
+        <label>Compatible gotohp credential or setup cookie value <input name="value" type="password" autocomplete="off" maxlength="65536" required></label>
+        <details class="account-help">
+          <summary>Where do I get this?</summary>
+          <p>If you already use gotohp, you can import a compatible credential here, or launch with your existing <code>gotohp.config</code> using <code>--config</code>.</p>
+          <p>For a new account, try <a href="https://accounts.google.com/EmbeddedSetup" target="_blank" rel="noreferrer">Google Embedded Setup ↗</a>. If Google accepts the sign-in, open your browser’s developer tools, go to Application or Storage → Cookies, and copy the value named <code>oauth_token</code>. Paste it here. This desk never asks for your Google password.</p>
+        </details>
         <p class="form-error" id="account-error" role="status" hidden></p><button class="primary" type="submit">Connect account</button>
       </form>
     </section>
