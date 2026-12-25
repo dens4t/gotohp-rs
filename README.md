@@ -18,7 +18,7 @@ Choose your binary from [Releases](../../releases) or [build from source](#build
 
 1. **Open the desk.** Run `gotohp-rs` with no arguments to open your browser. On a headless machine, use `gotohp-rs serve --no-open`.
 2. **Choose an account.** The app reads an existing `gotohp.config` if available. Otherwise, open **Account** to import a compatible gotohp credential or use the Google Embedded Setup flow when accepted by Google.
-3. **Upload.** Pick or drop media, adjust **Settings**, and press **Start upload**. The Windows native picker reads files directly; browser-only selection stages files locally first.
+3. **Upload.** Pick or drop media, adjust **Settings**, and press **Start upload**. The tab title shows batch progress, even when you switch tabs. Click **Notify on finish** and grant browser permission to get a completion summary. Keep the desk open; notifications are sent by the page. The Windows native picker reads files directly; browser-only selection stages files locally first.
 
 ### CLI examples
 
@@ -28,6 +28,8 @@ gotohp-rs creds set you@example.com
 gotohp-rs upload ./photos --recursive --threads 4
 gotohp-rs upload ./photos --recursive --album AUTO --use-quota --json
 ```
+
+Use a fixed port such as `gotohp-rs serve --port 8787` if you want the browser to remember notification permission and your opt-in across restarts. Browsers store them per origin, including the port.
 
 Use `gotohp-rs creds add -` to pass a credential via standard input. Use `--config PATH` to select a different settings file. The CLI reads saved accounts from that file and takes upload options from the command line.
 

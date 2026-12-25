@@ -7,6 +7,11 @@ if (fragment) {
   history.replaceState(null, '', location.pathname);
 }
 const token = sessionStorage.getItem('gotohp-key');
+const deskTitle = document.title;
+const canNotify = 'Notification' in window && window.isSecureContext;
+const notificationPreference = 'gotohp-notify-on-finish';
+let observedJob = null;
+let lastFinishedJob = null;
 let config = null;
 let selection = [];
 let offset = 0;
@@ -75,6 +80,71 @@ function controls() {
   $('source-label').textContent = first ? `${first.path}${selection.length > 1 ? ` + ${selection.length - 1} more` : ''}` : 'JPG / HEIC / RAW / VIDEO';
   $('destination').textContent = config?.selected
     ? `${config.selected}${usableAccount() ? '' : ' · token binding required'}` : 'No Google account selected';
+  if (staging) document.title = `Preparing · ${deskTitle}`;
+}
+
+function notificationsEnabled() {
+  return canNotify && Notification.permission === 'granted' && localStorage.getItem(notificationPreference) === 'on';
+}
+
+function notificationControl() {
+  const button = $('notifications');
+  button.hidden = !canNotify || !token;
+  if (button.hidden) return;
+  const enabled = notificationsEnabled();
+  button.setAttribute('aria-pressed', String(enabled));
+  button.textContent = enabled ? 'Notifications on' : 'Notify on finish';
+}
+
+$('notifications').onclick = async () => {
+  if (notificationsEnabled()) {
+    localStorage.removeItem(notificationPreference);
+  } else {
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission === 'granted') localStorage.setItem(notificationPreference, 'on');
+      else if (permission === 'denied') message('Notifications are blocked. Allow them in your browser’s site settings.');
+    } catch (error) { message(`Could not enable notifications: ${error.message}`); }
+  }
+  notificationControl();
+};
+window.addEventListener('storage', event => { if (event.key === notificationPreference) notificationControl(); });
+notificationControl();
+
+function finishNotification(result) {
+  if (!notificationsEnabled()) return;
+  const title = result.phase === 'cancelled' ? 'Upload cancelled' : result.phase === 'error' || result.failed ? 'Upload finished with errors' : 'Upload finished';
+  const counts = `${result.done} uploaded · ${result.skipped} skipped · ${result.failed} failed`;
+  const detail = result.total ? counts + (result.cancelled ? ` · ${result.cancelled} cancelled` : '') : result.message || 'No files processed.';
+  const tag = `gotohp-${result.job_id}`;
+  const show = () => {
+    const last = localStorage.getItem('gotohp-last-notification');
+    if (last === result.job_id) return;
+    localStorage.setItem('gotohp-last-notification', result.job_id);
+    try {
+      const notification = new Notification(title, {body: detail, tag});
+      notification.onclick = () => { window.focus(); notification.close(); };
+    } catch (_) { /* The tab title and ledger still show the result if the OS cannot display it. */ }
+  };
+  if (navigator.locks) navigator.locks.request('gotohp-finish-notification', show).catch(() => {});
+  else show();
+}
+
+function updateTab(result) {
+  const {job_id: id, phase, total_bytes: totalBytes, processed_bytes: processed, total, done, skipped, failed, cancelled} = result;
+  if (phase === 'idle') document.title = deskTitle;
+  else if (phase === 'scanning') document.title = `0% · ${deskTitle}`;
+  else if (phase === 'uploading' || phase === 'albums') {
+    const ratio = totalBytes ? processed / totalBytes : total ? (done + skipped + failed + cancelled) / total : 0;
+    document.title = `${Math.min(99, Math.floor(100 * ratio))}% · ${deskTitle}`;
+  } else if (phase === 'cancelled') document.title = `Cancelled · ${deskTitle}`;
+  else if (phase === 'error' || failed) document.title = `Finished with errors · ${deskTitle}`;
+  else if (phase === 'finished') document.title = total ? `100% · ${deskTitle}` : `No eligible files · ${deskTitle}`;
+
+  const terminal = ['finished', 'error', 'cancelled'].includes(phase);
+  if (terminal && observedJob !== null && lastFinishedJob !== id) finishNotification(result);
+  if (terminal) lastFinishedJob = id;
+  observedJob = id;
 }
 
 function bytes(value) {
@@ -101,6 +171,7 @@ function makeRow() {
 function render(data) {
   const oldPhase = summary.phase;
   summary = data.summary;
+  updateTab(summary);
   if (!busy()) stopping = false;
   if (summary.message) message(summary.message);
   else if (oldPhase !== summary.phase && notice) message('');
@@ -152,7 +223,8 @@ function scheduleRefresh() {
   refreshPending = true;
   if (refreshing) return;
   refreshing = true;
-  requestAnimationFrame(async () => {
+  // Background tabs pause animation frames; the server already throttles updates.
+  queueMicrotask(async () => {
     try {
       while (refreshPending) {
         refreshPending = false;
@@ -263,7 +335,7 @@ async function start() {
     setSelection([]);
     scheduleRefresh();
   } catch (error) { message(error.name === 'AbortError' ? 'Local file transfer cancelled.' : error.message); }
-  finally { staging = null; locked = false; stopping = false; controls(); }
+  finally { staging = null; locked = false; stopping = false; updateTab(summary); controls(); }
 }
 
 $('pick-files').onclick = () => pick(false);

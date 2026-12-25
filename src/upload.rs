@@ -62,6 +62,7 @@ pub struct Row {
 
 #[derive(Clone, Default, Serialize)]
 pub struct Summary {
+    pub job_id: String,
     pub phase: &'static str,
     pub total: usize,
     pub done: usize,
@@ -71,6 +72,7 @@ pub struct Summary {
     pub active: usize,
     pub total_bytes: u64,
     pub sent: u64,
+    pub processed_bytes: u64,
     pub message: String,
 }
 
@@ -89,9 +91,16 @@ pub struct Job {
 
 impl Job {
     pub fn new(phase: &'static str) -> Arc<Self> {
+        static NEXT_JOB_ID: AtomicUsize = AtomicUsize::new(1);
+        static START_TIME: LazyLock<i64> = LazyLock::new(|| chrono::Utc::now().timestamp_millis());
         Arc::new(Self {
             ledger: Mutex::new(Ledger {
                 summary: Summary {
+                    job_id: format!(
+                        "{}-{}",
+                        *START_TIME,
+                        NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed)
+                    ),
                     phase,
                     ..Summary::default()
                 },
@@ -166,6 +175,12 @@ impl Job {
         ledger.summary.skipped += usize::from(stage == Stage::Skipped);
         ledger.summary.failed += usize::from(stage == Stage::Failed);
         ledger.summary.cancelled += usize::from(stage == Stage::Cancelled);
+        if matches!(
+            stage,
+            Stage::Done | Stage::Skipped | Stage::Failed | Stage::Cancelled
+        ) {
+            ledger.summary.processed_bytes += ledger.rows[id].size - ledger.rows[id].sent;
+        }
         let row = &mut ledger.rows[id];
         row.stage = stage;
         row.message = message;
@@ -179,6 +194,8 @@ impl Job {
             return;
         }
         let sent = sent.min(ledger.rows[id].size);
+        ledger.summary.processed_bytes =
+            ledger.summary.processed_bytes - ledger.rows[id].sent + sent;
         ledger.summary.sent = ledger.summary.sent - ledger.rows[id].sent + sent;
         ledger.rows[id].sent = sent;
         drop(ledger);
