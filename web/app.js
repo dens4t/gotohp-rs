@@ -1,12 +1,6 @@
 'use strict';
 
 const $ = id => document.getElementById(id);
-const fragment = location.hash.slice(1);
-if (fragment) {
-  sessionStorage.setItem('gotohp-key', fragment);
-  history.replaceState(null, '', location.pathname);
-}
-const token = sessionStorage.getItem('gotohp-key');
 const deskTitle = document.title;
 const canNotify = 'Notification' in window && window.isSecureContext;
 const notificationPreference = 'gotohp-notify-on-finish';
@@ -29,7 +23,7 @@ const pageSize = 50;
 const rows = new Map();
 
 async function api(path, body, options = {}) {
-  const headers = {'x-session-token': token};
+  const headers = {};
   const request = {headers, ...options};
   if (body !== undefined) {
     request.method = 'POST';
@@ -42,7 +36,7 @@ async function api(path, body, options = {}) {
   const response = await fetch(`/api/${path}`, request);
   if (!response.ok) {
     const issue = await response.json().catch(() => null);
-    const error = new Error(issue?.error || (response.status === 403 ? 'Reopen the launch URL from your terminal.' : `Local server returned HTTP ${response.status}.`));
+    const error = new Error(issue?.error || (response.status === 403 ? 'Open the upload desk using the local address printed by gotohp-rs.' : `Local server returned HTTP ${response.status}.`));
     error.status = response.status;
     throw error;
   }
@@ -91,7 +85,7 @@ function notificationsEnabled() {
 
 function notificationControl() {
   const button = $('notifications');
-  button.hidden = !canNotify || !token;
+  button.hidden = !canNotify || !config;
   if (button.hidden) return;
   const enabled = notificationsEnabled();
   button.setAttribute('aria-pressed', String(enabled));
@@ -242,7 +236,7 @@ function scheduleRefresh() {
 }
 
 async function listen() {
-  while (token) {
+  while (true) {
     try {
       const response = await api('events');
       connection(true);
@@ -259,7 +253,10 @@ async function listen() {
           if (event.includes('data: ')) scheduleRefresh();
         }
       }
-    } catch (error) { message(error.message); }
+    } catch (error) {
+      if (error.status === 401) { lockDesk(); return; }
+      message(error.message);
+    }
     connection(false);
     await new Promise(resolve => setTimeout(resolve, 1200));
   }
@@ -484,8 +481,17 @@ $('settings-dialog').addEventListener('close', () => $('settings-form').reset())
 
 async function openDesk() {
   await loadConfig();
+  notificationControl();
   if ($('unlock-dialog').open) $('unlock-dialog').close();
   listen();
+}
+
+function lockDesk() {
+  config = null;
+  connection(false);
+  $('connection').textContent = 'Upload desk locked';
+  notificationControl();
+  if (!$('unlock-dialog').open) $('unlock-dialog').showModal();
 }
 
 $('unlock-dialog').addEventListener('cancel', event => event.preventDefault());
@@ -507,12 +513,7 @@ $('unlock-form').onsubmit = async event => {
 };
 
 controls();
-if (token) {
-  openDesk().catch(error => {
-    if (error.status === 401) $('unlock-dialog').showModal();
-    else { connection(false); message(error.message); }
-  });
-} else {
-  connection(false);
-  message('Open the full local launch URL printed by gotohp-rs.');
-}
+openDesk().catch(error => {
+  if (error.status === 401) lockDesk();
+  else { connection(false); message(error.message); }
+});

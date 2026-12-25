@@ -42,7 +42,6 @@ struct App {
     picker: Arc<Mutex<()>>,
     host: String,
     origin: String,
-    token: String,
     access: Arc<BrowserAccess>,
     updates: tokio::sync::watch::Sender<u64>,
     shutdown: tokio_util::sync::CancellationToken,
@@ -128,8 +127,7 @@ pub async fn serve(config: PathBuf, port: u16, open: bool) -> Result<()> {
         Arc::new(BrowserAccess::new(&password, address.port())?)
     };
     let origin = format!("http://{host}");
-    let token = random_hex::<32>()?;
-    let url = format!("{origin}/#{token}");
+    let url = format!("{origin}/");
     let app = App {
         shared: Arc::new(Mutex::new(Run {
             job: Job::new("idle"),
@@ -141,7 +139,6 @@ pub async fn serve(config: PathBuf, port: u16, open: bool) -> Result<()> {
         picker: Arc::new(Mutex::new(())),
         host,
         origin,
-        token,
         access,
         updates: tokio::sync::watch::channel(0).0,
         shutdown: Default::default(),
@@ -257,15 +254,12 @@ async fn browser_headers(State(app): State<App>, request: Request, next: Next) -
 async fn authorize(State(app): State<App>, request: Request, next: Next) -> Response {
     let headers = request.headers();
     let origin = headers.get("origin").and_then(|value| value.to_str().ok());
-    let token = headers
-        .get("x-session-token")
-        .and_then(|value| value.to_str().ok());
     let valid_origin = if request.method() == axum::http::Method::GET {
         origin.is_none_or(|origin| origin == app.origin)
     } else {
         origin == Some(&app.origin)
     };
-    if token != Some(&app.token) || !valid_origin {
+    if !valid_origin {
         return StatusCode::FORBIDDEN.into_response();
     }
     if request.uri().path() != "/api/unlock" && !app.access.authorized(headers) {
@@ -701,7 +695,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn api_rejects_requests_without_matching_session_and_origin() {
+    async fn api_requires_a_password_session_and_same_origin() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host = listener.local_addr().unwrap().to_string();
         let origin = format!("http://{host}");
@@ -717,7 +711,6 @@ mod tests {
             picker: Arc::new(Mutex::new(())),
             host,
             origin: origin.clone(),
-            token: "test-session".into(),
             access: Arc::new(
                 BrowserAccess::new("test-password", listener.local_addr().unwrap().port()).unwrap(),
             ),
@@ -729,41 +722,22 @@ mod tests {
         });
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
         let url = format!("{origin}/api/settings");
-        assert_eq!(client.get(&url).send().await.unwrap().status(), 403);
         assert_eq!(
             client
                 .get(&url)
                 .header("host", "example.test")
-                .header("x-session-token", "test-session")
                 .send()
                 .await
                 .unwrap()
                 .status(),
             421
         );
-        assert_eq!(
-            client
-                .post(format!("{origin}/api/cancel"))
-                .header("origin", "https://example.test")
-                .header("x-session-token", "test-session")
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            403
-        );
-        let response = client
-            .get(&url)
-            .header("x-session-token", "test-session")
-            .send()
-            .await
-            .unwrap();
+        let response = client.get(&url).send().await.unwrap();
         assert_eq!(response.status(), 401);
         let unlock = || {
             client
                 .post(format!("{origin}/api/unlock"))
                 .header("origin", &origin)
-                .header("x-session-token", "test-session")
                 .header("content-type", "application/json")
         };
         let response = unlock()
@@ -775,9 +749,29 @@ mod tests {
         let set_cookie = response.headers()[header::SET_COOKIE].to_str().unwrap();
         assert!(set_cookie.contains("HttpOnly") && set_cookie.contains("SameSite=Strict"));
         let cookie = set_cookie.split(';').next().unwrap();
+        assert_eq!(
+            client
+                .post(format!("{origin}/api/cancel"))
+                .header("origin", "https://example.test")
+                .header("cookie", cookie)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        assert_eq!(
+            client
+                .get(&url)
+                .header("cookie", "gotohp_access=invalid")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
         let response = client
             .get(&url)
-            .header("x-session-token", "test-session")
             .header("cookie", cookie)
             .send()
             .await

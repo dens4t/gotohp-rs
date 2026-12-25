@@ -24,7 +24,7 @@ Choose your binary from [Releases](../../releases) or [build from source](#build
 
 GitHub Actions builds and tests these binaries and publishes a SHA-256 checksum for each. On macOS and Linux, run `chmod +x <downloaded-file>` before launching it. macOS binaries are not signed or notarized.
 
-1. **Open the desk.** Run `gotohp-rs` with no arguments to open your browser. On a headless machine, use `gotohp-rs serve --no-open`. With the full launch URL, enter the default desk password `123456` unless you set your own.
+1. **Open the desk.** Run `gotohp-rs` with no arguments to open your browser. On a headless machine, use `gotohp-rs serve --no-open --port 8787`. Open the plain local URL printed in the terminal and enter the default desk password `123456` unless you set your own.
 2. **Choose an account.** The app reads an existing `gotohp.config` if available. Otherwise, open **Account** to import a compatible gotohp credential or use the Google Embedded Setup flow when accepted by Google.
 3. **Upload.** Pick or drop media, adjust **Settings**, and press **Start upload**. The tab title shows batch progress, even when you switch tabs. Click **Notify on finish** and grant browser permission to get a completion summary. Keep the desk open; notifications are sent by the page. The Windows native picker reads files directly; browser-only selection stages files locally first.
 
@@ -72,7 +72,7 @@ chmod +x gotohp-rs-linux-arm64
 ./gotohp-rs-linux-arm64 serve --no-open --port 8787
 ```
 
-From your computer, run `ssh -N -L 8787:127.0.0.1:8787 user@armbian`, then open the **full URL** printed on the board, including its `#` token. For large batches already on the board, use `upload` from its terminal to stream from disk without browser staging.
+From your computer, run `ssh -N -L 8787:127.0.0.1:8787 user@armbian`, then open `http://127.0.0.1:8787/` and enter the desk password. For large batches already on the board, use `upload` from its terminal to stream from disk without browser staging.
 
 ## Build from source
 
