@@ -57,9 +57,9 @@
         </div>
         <fieldset class="worker-guide">
           <legend>Worker recommendation</legend>
-          <label>Measured upload speed (Mbps) <input id="upload-speed" type="number" min="0.01" step="any" placeholder="e.g. 35" inputmode="decimal"></label>
-          <button id="recommend-workers" type="button">Suggest workers</button>
-          <p id="worker-suggestion" role="status">Use the upload result from a speed test on the machine running gotohp-rs.</p>
+          <label>Upload speed (Mbps) <input id="upload-speed" type="number" min="0.01" step="any" placeholder="Test now or enter manually" inputmode="decimal"></label>
+          <div class="worker-buttons"><button id="test-upload-speed" type="button">Test upload speed</button><button id="recommend-workers" type="button">Suggest workers</button></div>
+          <p id="worker-suggestion" role="status">Tests from the upload machine using up to 8 MiB of test data sent to Cloudflare.</p>
         </fieldset>
         <div class="checks">
           <label><input name="recursive" type="checkbox"> Include subfolders</label>

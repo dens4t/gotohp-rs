@@ -373,7 +373,7 @@ for (const button of document.querySelectorAll('[data-close]')) button.onclick =
 $('settings-open').onclick = () => {
   const form = $('settings-form');
   form.reset();
-  $('worker-suggestion').textContent = 'Use the upload result from a speed test on the machine running gotohp-rs.';
+  if (!$('test-upload-speed').disabled) $('worker-suggestion').textContent = 'Tests from the upload machine using up to 8 MiB of test data sent to Cloudflare.';
   for (const [key, value] of Object.entries(config.options)) {
     const input = form.elements.namedItem(key);
     if (!input) continue;
@@ -384,6 +384,25 @@ $('settings-open').onclick = () => {
   $('clear-proxy-row').hidden = !config.proxy_configured;
   message('', 'settings-error');
   $('settings-dialog').showModal();
+};
+$('test-upload-speed').onclick = async () => {
+  const button = $('test-upload-speed');
+  const manual = $('recommend-workers');
+  const input = $('upload-speed');
+  const output = $('worker-suggestion');
+  button.disabled = manual.disabled = input.disabled = true;
+  output.textContent = 'Testing the upload machine’s connection…';
+  try {
+    const result = await (await api('upload-speed', {})).json();
+    if (!$('settings-dialog').open) return;
+    input.value = String(Math.max(0.01, Number(result.upload_mbps.toPrecision(3))));
+    $('settings-form').elements.upload_threads.value = result.workers;
+    output.textContent = `${input.value} Mbps measured · ${result.workers} ${result.workers === 1 ? 'worker' : 'workers'} suggested. Save settings to use this for your next upload.`;
+  } catch (error) {
+    output.textContent = `${error.message} You can still enter your upload speed manually.`;
+  } finally {
+    button.disabled = manual.disabled = input.disabled = false;
+  }
 };
 $('recommend-workers').onclick = async () => {
   const input = $('upload-speed');

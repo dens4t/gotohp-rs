@@ -109,6 +109,7 @@ pub async fn serve(config: PathBuf, port: u16, open: bool) -> Result<()> {
 fn router(app: App) -> Router {
     let api = Router::new()
         .route("/api/worker-recommendation", get(worker_recommendation))
+        .route("/api/upload-speed", post(upload_speed))
         .route("/api/settings", get(settings).post(save_settings))
         .route("/api/accounts", post(accounts))
         .route("/api/pick", post(pick))
@@ -149,6 +150,20 @@ struct UploadSpeed {
 
 async fn worker_recommendation(Query(speed): Query<UploadSpeed>) -> WebResult<Json<u16>> {
     Ok(Json(crate::config::recommend_threads(speed.upload_mbps)?))
+}
+
+async fn upload_speed(State(app): State<App>) -> WebResult<Json<crate::speed::Measurement>> {
+    let _staging = app.staging.try_lock().map_err(|_| busy())?;
+    if app.shared.lock().await.job.is_running() {
+        return Err(busy());
+    }
+    let proxy = Config::load(&app.config.lock().await)?.preferences()?.proxy;
+    let result = app
+        .shutdown
+        .run_until_cancelled(crate::speed::measure(&proxy))
+        .await
+        .context("Local server is shutting down")??;
+    Ok(Json(result))
 }
 
 async fn browser_headers(State(app): State<App>, request: Request, next: Next) -> Response {

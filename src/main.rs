@@ -1,6 +1,7 @@
 mod config;
 mod photos;
 mod protocol;
+mod speed;
 mod upload;
 mod web;
 

@@ -431,7 +431,7 @@ pub async fn prepare_credential(value: &str, proxy: &str) -> Result<String> {
     Ok(credential)
 }
 
-fn client(proxy: &str) -> Result<Client> {
+pub(crate) fn client(proxy: &str) -> Result<Client> {
     let mut builder = Client::builder()
         .use_rustls_tls()
         .redirect(reqwest::redirect::Policy::none())

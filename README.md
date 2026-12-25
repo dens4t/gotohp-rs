@@ -37,7 +37,7 @@ Use `gotohp-rs creds add -` to pass a credential via standard input. Use `--conf
 
 Workers are simultaneous file uploads. The default is **3**; you can set **1–32** for the next run in **Settings → Upload workers**, or use `--threads` on the CLI.
 
-For a starting point, enter the **upload Mbps** measured on the **machine doing the uploading** and click **Suggest workers**, then save. On the CLI, `gotohp-rs recommend-threads 35` prints `3`.
+Click **Test upload speed** to measure from the **machine doing the uploading** and fill in a suggested worker count. The test sends up to 8 MiB of generated data to Cloudflare using the saved proxy, if set. Save settings to apply the suggestion. You can also enter a speed manually and click **Suggest workers**. On the CLI, `gotohp-rs recommend-threads 35` prints `3`.
 
 | Upload speed | Starting workers |
 | --- | ---: |
@@ -48,7 +48,7 @@ For a starting point, enter the **upload Mbps** measured on the **machine doing 
 | 100–under 250 Mbps | 6 |
 | 250 Mbps or more | 8 |
 
-These are starting points, not speed guarantees. Actual throughput depends on the files, Wi-Fi, storage, CPU, and Google’s rate limits. If a higher count adds retries or doesn’t improve throughput, lower it. The app does not run a speed test or change an active batch’s worker count.
+These are starting points, not speed guarantees. The test measures the connection to Cloudflare; actual upload throughput depends on files, Wi-Fi, storage, CPU, and Google’s rate limits. If a higher count adds retries or doesn’t improve throughput, lower it. The app does not run the speed test in the background or change an active batch’s worker count.
 
 ## Armbian and other headless machines
 
