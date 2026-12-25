@@ -4,6 +4,8 @@
 
 Drop a batch into the browser or point the CLI at a directory. Watch each file move through the transfer ledger, skip files already in Google Photos, and retry the ones that fail. The neobrutalist UI is embedded in one Rust executable—no Node, browser extensions, or external frontend assets.
 
+![The gotohp upload desk with a yellow drop zone and a live transfer ledger](docs/upload-desk.png)
+
 | What you need | How it works |
 | --- | --- |
 | **A desktop uploader** | Drag in files, choose an account, and follow the live ledger in your browser. |
